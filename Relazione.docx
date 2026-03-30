@@ -1,0 +1,640 @@
+#include "common.h"
+#include "ipc_utils.h"
+#include <math.h>
+static ShmData *shm = NULL;
+static int msgid = -1;
+static sem_t *sem_mutex = NULL;
+static sem_t *sem_barrier = NULL;
+
+void cleanup(void) {
+    if (shm) {
+        shm->simulazione_attiva = 0;
+        chiudi_shm(shm);
+    }
+    if (sem_mutex) chiudi_sem(sem_mutex);
+    if (sem_barrier) chiudi_sem(sem_barrier);
+}
+
+void sigint_handler(int sig) {
+    (void)sig;
+    printf("\n[RESPONSABILE] Terminazione forzata...\n");
+    fflush(stdout);
+    cleanup();
+    distruggi_shm();
+    distruggi_tutti_sem();
+    if (msgid != -1) distruggi_msg_queue(msgid);
+    exit(EXIT_SUCCESS);
+}
+
+void assegna_operatori(Config *cfg, int *assegnazione) {
+    /* Criterio: assegna proporzionalmente ai tempi di servizio */
+    int tempi[NUM_STAZIONI] = {
+        cfg->avg_srvc_primi,
+        cfg->avg_srvc_main_course,
+        cfg->avg_srvc_coffee,
+        cfg->avg_srvc_cassa
+    };
+   
+    /* 1. Calcola tempo totale */
+    int tempo_totale = 0;
+    for (int i = 0; i < NUM_STAZIONI; i++) {
+        tempo_totale += tempi[i];
+    }
+   
+    /* 2. Garantisce almeno 1 operatore per stazione */
+    for (int i = 0; i < NUM_STAZIONI; i++) {
+        assegnazione[i] = 1;
+    }
+   
+    int operatori_disponibili = cfg->nof_workers - NUM_STAZIONI;
+   
+    /* 3. Assegnazione proporzionale con arrotondamento */
+    int assegnati_extra = 0;
+    for (int i = 0; i < NUM_STAZIONI; i++) {
+        float proporzione = (float)tempi[i] / tempo_totale;
+        int extra = (int)round(proporzione * operatori_disponibili);
+        assegnazione[i] += extra;
+        assegnati_extra += extra;
+    }
+   
+    /* 4. Gestisce eventuali differenze da arrotondamento */
+    int differenza = operatori_disponibili - assegnati_extra;
+   
+    if (differenza != 0) {
+        /* Trova la stazione con tempo più alto */
+        int max_idx = 0;
+        for (int i = 1; i < NUM_STAZIONI; i++) {
+            if (tempi[i] > tempi[max_idx]) {
+                max_idx = i;
+            }
+        }
+        assegnazione[max_idx] += differenza;
+    }
+   
+    /* 5. Log dettagliato */
+    printf("[RESPONSABILE] Assegnazione operatori (tempo totale=%d):\n", tempo_totale);
+    const char *nomi[] = {"PRIMI", "SECONDI", "COFFEE", "CASSA"};
+    for (int i = 0; i < NUM_STAZIONI; i++) {
+        float perc = 100.0 * tempi[i] / tempo_totale;
+        printf("  %s: %d sec (%.1f%%) → %d operatori\n",
+               nomi[i], tempi[i], perc, assegnazione[i]);
+    }
+    fflush(stdout);
+}
+void inizializza_porzioni(ShmData *shm, Config *cfg) {
+    for (int i = 0; i < MAX_TIPI_PRIMI; i++)
+        shm->porzioni_primi[i] = cfg->avg_refill_primi;
+    for (int i = 0; i < MAX_TIPI_SECONDI; i++)
+        shm->porzioni_secondi[i] = cfg->avg_refill_secondi;
+}
+
+void refill_porzioni(ShmData *shm, Config *cfg, sem_t *mutex) {
+    sem_wait(mutex);
+    for (int i = 0; i < MAX_TIPI_PRIMI; i++) {
+        if (shm->porzioni_primi[i] < cfg->max_porzioni_primi) {
+            int aggiunti = cfg->avg_refill_primi;
+            if (shm->porzioni_primi[i] + aggiunti > cfg->max_porzioni_primi)
+                aggiunti = cfg->max_porzioni_primi - shm->porzioni_primi[i];
+            shm->porzioni_primi[i] += aggiunti;
+        }
+    }
+    for (int i = 0; i < MAX_TIPI_SECONDI; i++) {
+        if (shm->porzioni_secondi[i] < cfg->max_porzioni_secondi) {
+            int aggiunti = cfg->avg_refill_secondi;
+            if (shm->porzioni_secondi[i] + aggiunti > cfg->max_porzioni_secondi)
+                aggiunti = cfg->max_porzioni_secondi - shm->porzioni_secondi[i];
+            shm->porzioni_secondi[i] += aggiunti;
+        }
+    }
+    sem_post(mutex);
+}
+
+int main(int argc, char *argv[]) {
+    (void)argc; (void)argv;
+   
+    Config cfg;
+    Menu menu;
+   
+    signal(SIGINT, sigint_handler);
+    srand(time(NULL));
+   
+    printf("[RESPONSABILE] Avvio simulazione mensa...\n");
+    fflush(stdout);
+   
+    /* Carica configurazione */
+    if (carica_config("config.conf", &cfg) < 0)
+        error_exit("Errore caricamento config");
+    if (carica_menu("menu.txt", &menu) < 0)
+        error_exit("Errore caricamento menu");
+   
+    printf("[RESPONSABILE] Config: %d giorni, %d workers, %d utenti\n",
+           cfg.sim_duration, cfg.nof_workers, cfg.nof_users);
+    fflush(stdout);
+   
+    /* Crea risorse IPC */
+    shm = crea_shm();
+    msgid = crea_msg_queue();
+   
+    sem_mutex = crea_sem(SEM_MUTEX, 1);
+    sem_barrier = crea_sem(SEM_INIT, 0);
+    sem_t *sem_primi = crea_sem(SEM_PRIMI, cfg.nof_wk_seats_primi);
+    sem_t *sem_secondi = crea_sem(SEM_SECONDI, cfg.nof_wk_seats_secondi);
+    sem_t *sem_coffee = crea_sem(SEM_COFFEE, cfg.nof_wk_seats_coffee);
+    sem_t *sem_cassa = crea_sem(SEM_CASSA, cfg.nof_wk_seats_cassa);
+    sem_t *sem_tavoli = crea_sem(SEM_TAVOLI, cfg.nof_table_seats);
+   
+    /* Inizializza memoria condivisa */
+    shm->operatori_attivi_giornata = 0;
+    shm->operatori_attivi_tot = 0;
+    shm->simulazione_attiva = 1;
+    shm->giorno_corrente = 1;
+    shm->fine_giornata = 0;
+    shm->assegnazioni_pronte = 0;
+    memcpy(&shm->menu, &menu, sizeof(Menu));
+    inizializza_porzioni(shm, &cfg);
+   
+    /* Calcola assegnazione INIZIALE */
+    int assegnazione[NUM_STAZIONI];
+    assegna_operatori(&cfg, assegnazione);
+   
+    /* Salva numero operatori (esclusi cassieri) */
+    shm->num_operatori = assegnazione[STAZ_PRIMI] +
+                         assegnazione[STAZ_SECONDI] +
+                         assegnazione[STAZ_COFFEE];
+   
+    printf("[RESPONSABILE] Operatori distribuzione: %d, Cassieri: %d\n",
+           shm->num_operatori, assegnazione[STAZ_CASSA]);
+    fflush(stdout);
+   
+    int num_processi = cfg.nof_workers + cfg.nof_users;
+    char id_str[32];
+    char tipo_str[32];
+    char *envp[] = {NULL};
+   
+    /* Inizializza contatori operatori attivi */
+    for (int i = 0; i < NUM_STAZIONI; i++) {
+        shm->operatori_attivi_stazione[i] = 0;
+    }
+   
+    /* ===== CREA OPERATORI DISTRIBUZIONE (PRIMI, SECONDI, COFFEE) ===== */
+    int id_operatore = 0;
+   
+    printf("[RESPONSABILE] Creazione operatori distribuzione...\n");
+    fflush(stdout);
+   
+    for (int staz = 0; staz < NUM_STAZIONI - 1; staz++) {  /* -1 per escludere CASSA */
+        for (int i = 0; i < assegnazione[staz]; i++) {
+           
+            /* Salva assegnazione INIZIALE in shm */
+            shm->assegnazioni_operatori[id_operatore] = staz;
+           
+            pid_t pid = fork();
+            if (pid < 0) error_exit("fork operatore");
+           
+            if (pid == 0) {
+                /* PROCESSO FIGLIO - OPERATORE */
+                snprintf(id_str, sizeof(id_str), "%d", id_operatore);
+               
+                /* PASSA SOLO ID (non tipo stazione!) */
+                char *args[] = {"./operatore", id_str, NULL};
+                execve("./operatore", args, envp);
+                error_exit("execve operatore");
+            }
+           
+            id_operatore++;
+        }
+    }
+   
+    printf("[RESPONSABILE] Creati %d operatori distribuzione\n", id_operatore);
+    fflush(stdout);
+   
+    /* ===== CREA CASSIERI (CASSA) - SEPARATI ===== */
+    printf("[RESPONSABILE] Creazione cassieri...\n");
+    fflush(stdout);
+   
+    for (int i = 0; i < assegnazione[STAZ_CASSA]; i++) {
+        pid_t pid = fork();
+        if (pid < 0) error_exit("fork cassiere");
+       
+        if (pid == 0) {
+            /* PROCESSO FIGLIO - CASSIERE */
+            snprintf(tipo_str, sizeof(tipo_str), "%d", STAZ_CASSA);
+            snprintf(id_str, sizeof(id_str), "%d", id_operatore);
+           
+            /* CASSIERE: Passa tipo (FISSO) + id */
+            char *args[] = {"./cassiere", tipo_str, id_str, NULL};
+            execve("./cassiere", args, envp);
+            error_exit("execve cassiere");
+        } else {
+            /* Padre: conta cassiere */
+            shm->operatori_attivi_stazione[STAZ_CASSA]++;
+        }
+       
+        id_operatore++;
+    }
+   
+    printf("[RESPONSABILE] Creati %d cassieri\n", assegnazione[STAZ_CASSA]);
+    fflush(stdout);
+   
+    /* ===== CREA UTENTI ===== */
+    printf("[RESPONSABILE] Creazione utenti...\n");
+    fflush(stdout);
+   
+    for (int i = 0; i < cfg.nof_users; i++) {
+        pid_t pid = fork();
+        if (pid < 0) error_exit("fork utente");
+       
+        if (pid == 0) {
+            snprintf(id_str, sizeof(id_str), "%d", i);
+            char *args[] = {"./utente", id_str, NULL};
+            execve("./utente", args, envp);
+            error_exit("execve utente");
+        }
+    }
+   
+    printf("[RESPONSABILE] Creati %d utenti\n", cfg.nof_users);
+    fflush(stdout);
+   
+    printf("[RESPONSABILE] Attendo inizializzazione di %d processi...\n", num_processi);
+    fflush(stdout);
+   
+    /* Attende che tutti i processi siano pronti (barrier) */
+    for (int i = 0; i < num_processi; i++) {
+        sem_wait(sem_barrier);
+    }
+   
+    printf("[RESPONSABILE] Tutti i processi pronti. Inizio simulazione!\n");
+    fflush(stdout);
+   
+    /* ===== SIMULAZIONE MULTI-GIORNATA ===== */
+    for (int giorno = 1; giorno <= cfg.sim_duration; giorno++) {
+        printf("\n========================================\n");
+        printf("[RESPONSABILE] === GIORNO %d/%d ===\n", giorno, cfg.sim_duration);
+        printf("========================================\n");
+        fflush(stdout);
+       
+        sem_wait(sem_mutex);
+       
+        /* RICALCOLA ASSEGNAZIONI per operatori distribuzione */
+        assegna_operatori(&cfg, assegnazione);
+       
+        /* SCRIVI ASSEGNAZIONI IN SHM (solo PRIMI/SECONDI/COFFEE) */
+        int id_op = 0;
+        for (int staz = 0; staz < NUM_STAZIONI - 1; staz++) {  /* -1: escludi CASSA */
+            for (int i = 0; i < assegnazione[staz]; i++) {
+                shm->assegnazioni_operatori[id_op] = staz;
+                id_op++;
+            }
+        }
+       
+        /* Reset contatori operatori attivi (solo PRIMI/SECONDI/COFFEE) */
+        for (int i = 0; i < NUM_STAZIONI - 1; i++) {
+            shm->operatori_attivi_stazione[i] = 0;
+        }
+        /* NOTA: operatori_attivi_stazione[STAZ_CASSA] rimane invariato! */
+       shm->operatori_attivi_giornata = 0;
+        /* Segnala che assegnazioni sono pronte */
+        shm->assegnazioni_pronte = 1;
+        shm->giorno_corrente = giorno;
+        shm->fine_giornata = 0;
+        reset_stats_giorno(shm);
+        inizializza_porzioni(shm, &cfg);
+       
+        sem_post(sem_mutex);
+       
+        /* ========== CALCOLA POSTAZIONI TARGET (MIN tra assegnati e disponibili) ========== */
+int max_postazioni_primi = (assegnazione[STAZ_PRIMI] < cfg.nof_wk_seats_primi) ?
+                            assegnazione[STAZ_PRIMI] : cfg.nof_wk_seats_primi;
+                           
+int max_postazioni_secondi = (assegnazione[STAZ_SECONDI] < cfg.nof_wk_seats_secondi) ?
+                              assegnazione[STAZ_SECONDI] : cfg.nof_wk_seats_secondi;
+                             
+int max_postazioni_coffee = (assegnazione[STAZ_COFFEE] < cfg.nof_wk_seats_coffee) ?
+                             assegnazione[STAZ_COFFEE] : cfg.nof_wk_seats_coffee;
+
+int postazioni_target = max_postazioni_primi + max_postazioni_secondi + max_postazioni_coffee;
+
+printf("[RESPONSABILE] Postazioni disponibili vs assegnati:\n");
+printf("  PRIMI: %d postazioni, %d operatori → target %d\n",
+       cfg.nof_wk_seats_primi, assegnazione[STAZ_PRIMI], max_postazioni_primi);
+printf("  SECONDI: %d postazioni, %d operatori → target %d\n",
+       cfg.nof_wk_seats_secondi, assegnazione[STAZ_SECONDI], max_postazioni_secondi);
+printf("  COFFEE: %d postazioni, %d operatori → target %d\n",
+       cfg.nof_wk_seats_coffee, assegnazione[STAZ_COFFEE], max_postazioni_coffee);
+printf("  TOTALE: %d postazioni da occupare (su %d operatori assegnati)\n",
+       postazioni_target, shm->num_operatori);
+fflush(stdout);
+
+/* ASPETTA CHE TUTTE LE POSTAZIONI DISPONIBILI SIANO OCCUPATE */
+printf("[RESPONSABILE] Attendo che postazioni vengano occupate...\n");
+fflush(stdout);
+
+int tentativi_attesa = 0;
+while (1) {
+    sem_wait(sem_mutex);
+   
+    /* Conta operatori EFFETTIVAMENTE ATTIVI (con postazione) */
+    int op_attivi = shm->operatori_attivi_stazione[STAZ_PRIMI] +
+                    shm->operatori_attivi_stazione[STAZ_SECONDI] +
+                    shm->operatori_attivi_stazione[STAZ_COFFEE];
+   
+    sem_post(sem_mutex);
+   
+    /* Aspetta che TUTTE LE POSTAZIONI DISPONIBILI siano occupate */
+    if (op_attivi >= postazioni_target) {
+        break;  /* Tutte le postazioni occupate! */
+    }
+   
+    usleep(10000);  /* 10ms */
+    tentativi_attesa++;
+   
+    if (tentativi_attesa % 100 == 0) {
+        printf("[RESPONSABILE] Attesa postazioni: %d/%d occupate\n",
+               op_attivi, postazioni_target);
+        fflush(stdout);
+    }
+   
+    /* Timeout safety: dopo 10 secondi procede comunque */
+    if (tentativi_attesa > 1000) {
+        printf("[RESPONSABILE] ⚠ TIMEOUT attesa postazioni! Procedo comunque.\n");
+        fflush(stdout);
+        break;
+    }
+}
+
+printf("[RESPONSABILE] ✓ Postazioni occupate! Tutti gli operatori ai loro posti!\n");
+       
+       
+       
+        printf("  PRIMI: %d operatori\n", shm->operatori_attivi_stazione[STAZ_PRIMI]);
+        printf("  SECONDI: %d operatori\n", shm->operatori_attivi_stazione[STAZ_SECONDI]);
+        printf("  COFFEE: %d operatori\n", shm->operatori_attivi_stazione[STAZ_COFFEE]);
+        printf("  CASSA: %d cassieri\n", shm->operatori_attivi_stazione[STAZ_CASSA]);
+        fflush(stdout);
+       
+        /* Reset flag assegnazioni */
+        sem_wait(sem_mutex);
+        shm->assegnazioni_pronte = 0;
+        sem_post(sem_mutex);
+       
+        /* ===== SIMULA GIORNATA (720 minuti) ===== */
+        printf("[RESPONSABILE] Avvio simulazione giornata...\n");
+        fflush(stdout);
+       
+        int minuti_giornata = 720;
+        int intervallo_refill = 60;
+       
+        for (int minuto = 0; minuto < minuti_giornata; minuto += intervallo_refill) {
+            struct timespec ts = {0, intervallo_refill * cfg.n_nano_secs};
+            nanosleep(&ts, NULL);
+            refill_porzioni(shm, &cfg, sem_mutex);
+        }
+       
+        /* ===== FINE GIORNATA ===== */
+printf("[RESPONSABILE] Fine giornata %d (minuto 720).\n", giorno);
+fflush(stdout);
+
+sem_wait(sem_mutex);
+shm->fine_giornata = 1;
+sem_post(sem_mutex);
+
+/* ========== PHASE 1: BARRIER - Attende svuotamento CODE ========== */
+printf("[RESPONSABILE] PHASE 1: Attendo svuotamento code...\n");
+fflush(stdout);
+
+int attese_code = 0;
+int max_attese_code = 600;  /* 600 * 100ms = 60 secondi reali */
+
+while (attese_code < max_attese_code) {
+    sem_wait(sem_mutex);
+    int utenti_in_coda_totali = 0;
+   
+    /* Somma TUTTE le code (PRIMI, SECONDI, COFFEE, CASSA) */
+    for (int staz = 0; staz < NUM_STAZIONI; staz++) {
+        utenti_in_coda_totali += shm->code_lunghezza[staz];
+    }
+    sem_post(sem_mutex);
+   
+    if (utenti_in_coda_totali == 0) {
+        printf("[RESPONSABILE] ✓ Code vuote! Tutti gli utenti processati.\n");
+        fflush(stdout);
+        break;
+    }
+   
+    usleep(100000);  /* 100ms */
+    attese_code++;
+   
+    /* Log periodico ogni secondo */
+    if (attese_code % 10 == 0) {
+        printf("[RESPONSABILE] Ancora %d utenti in coda (%.1fs trascorsi)...\n",
+               utenti_in_coda_totali, attese_code / 10.0);
+        fflush(stdout);
+    }
+}
+
+if (attese_code >= max_attese_code) {
+    printf("[RESPONSABILE] ⚠ TIMEOUT svuotamento code (60s)! Forzo terminazione.\n");
+    fflush(stdout);
+}
+
+/* ========== PHASE 2: Attende rilascio OPERATORI DISTRIBUZIONE ========== */
+printf("[RESPONSABILE] PHASE 2: Attendo rilascio postazioni operatori distribuzione...\n");
+fflush(stdout);
+
+tentativi_attesa = 0;
+int max_attese_operatori = 100;  /* 100 * 100ms = 10 secondi */
+
+while (tentativi_attesa < max_attese_operatori) {
+    sem_wait(sem_mutex);
+   
+    /* Conta operatori attivi SOLO su PRIMI/SECONDI/COFFEE
+       (CASSIERI hanno già finito perché code svuotate!) */
+    int op_attivi = shm->operatori_attivi_stazione[STAZ_PRIMI] +
+                    shm->operatori_attivi_stazione[STAZ_SECONDI] +
+                    shm->operatori_attivi_stazione[STAZ_COFFEE];
+   
+    sem_post(sem_mutex);
+   
+    if (op_attivi == 0) {
+        printf("[RESPONSABILE] ✓ Tutti gli operatori distribuzione hanno rilasciato!\n");
+        fflush(stdout);
+        break;
+    }
+   
+    usleep(100000);  /* 100ms */
+    tentativi_attesa++;
+   
+    /* Log periodico ogni secondo */
+    if (tentativi_attesa % 10 == 0) {
+        printf("[RESPONSABILE] Attesa rilascio: ancora %d operatori attivi\n", op_attivi);
+        fflush(stdout);
+    }
+}
+
+if (tentativi_attesa >= max_attese_operatori) {
+    printf("[RESPONSABILE] ⚠ TIMEOUT rilascio operatori (10s)!\n");
+    fflush(stdout);
+}
+
+printf("[RESPONSABILE] Giornata %d completata correttamente.\n", giorno);
+fflush(stdout);
+       
+        sem_wait(sem_mutex);
+       
+        /* Aggiorna statistiche totali */
+        shm->utenti_serviti_tot += shm->utenti_serviti_oggi;
+        shm->utenti_non_serviti_tot += shm->utenti_non_serviti_oggi;
+        shm->operatori_attivi_tot += shm->operatori_attivi_giornata;
+        shm->ricavo_tot += shm->ricavo_oggi;
+        shm->pause_tot += shm->pause_oggi;
+        for (int i = 0; i < NUM_STAZIONI; i++) {
+            shm->piatti_distribuiti_tot[i] += shm->piatti_distribuiti_oggi[i];
+            shm->tempo_attesa_tot[i] += shm->tempo_attesa_oggi[i];
+            shm->num_attese_tot[i] += shm->num_attese_oggi[i];
+        }
+       
+        /* Verifica overload */
+        int utenti_in_coda = 0;
+        for (int i = 0; i < NUM_STAZIONI; i++)
+            utenti_in_coda += shm->code_lunghezza[i];
+           
+        /* Calcola piatti avanzati */
+        int avanzati_primi = 0, avanzati_secondi = 0;
+        for (int i = 0; i < MAX_TIPI_PRIMI; i++) avanzati_primi += shm->porzioni_primi[i];
+        for (int i = 0; i < MAX_TIPI_SECONDI; i++) avanzati_secondi += shm->porzioni_secondi[i];
+       
+        shm->piatti_avanzati_oggi[STAZ_PRIMI] = avanzati_primi;
+        shm->piatti_avanzati_oggi[STAZ_SECONDI] = avanzati_secondi;
+        shm->piatti_avanzati_tot[STAZ_PRIMI] += avanzati_primi;
+        shm->piatti_avanzati_tot[STAZ_SECONDI] += avanzati_secondi;
+       
+        sem_post(sem_mutex);
+       
+        stampa_stats_giorno(shm, giorno, &cfg);
+       
+        if (utenti_in_coda > cfg.overload_threshold) {
+            printf("\n[RESPONSABILE] OVERLOAD! Utenti in coda: %d > %d\n",
+                   utenti_in_coda, cfg.overload_threshold);
+            fflush(stdout);
+            sem_wait(sem_mutex);
+            shm->causa_terminazione = 1;
+            sem_post(sem_mutex);
+            break;
+        }
+    }
+   
+    printf("\n[RESPONSABILE] Fine simulazione. Attendo terminazione processi...\n");
+    fflush(stdout);
+   
+    sem_wait(sem_mutex);
+    shm->simulazione_attiva = 0;
+    sem_post(sem_mutex);
+   
+    /* Sveglia tutti i processi bloccati sui semafori */
+    for (int i = 0; i < cfg.nof_table_seats * 2; i++) {
+        sem_post(sem_tavoli);
+    }
+    for (int i = 0; i < cfg.nof_wk_seats_primi * 2; i++) {
+        sem_post(sem_primi);
+    }
+    for (int i = 0; i < cfg.nof_wk_seats_secondi * 2; i++) {
+        sem_post(sem_secondi);
+    }
+    for (int i = 0; i < cfg.nof_wk_seats_coffee * 2; i++) {
+        sem_post(sem_coffee);
+    }
+    for (int i = 0; i < cfg.nof_wk_seats_cassa * 2; i++) {
+        sem_post(sem_cassa);
+    }
+
+    /* Attendi 2 secondi che i processi terminino volontariamente */
+    printf("[RESPONSABILE] Attendo 2 secondi per terminazione volontaria...\n");
+    fflush(stdout);
+    struct timespec timeout = {2, 0};
+    nanosleep(&timeout, NULL);
+
+    /* Raccoglie i processi terminati con WNOHANG (non bloccante) */
+    int terminati = 0;
+    for (int i = 0; i < num_processi; i++) {
+        pid_t pid = waitpid(-1, NULL, WNOHANG);
+        if (pid > 0) {
+            terminati++;
+        }
+    }
+
+    printf("[RESPONSABILE] %d/%d processi terminati volontariamente\n",
+           terminati, num_processi);
+    fflush(stdout);
+   
+    /* Se ci sono ancora processi vivi, invio SIGTERM */
+    if (terminati < num_processi) {
+        printf("[RESPONSABILE] Invio SIGTERM ai processi rimanenti...\n");
+        fflush(stdout);
+       
+        /* Blocca SIGTERM per il responsabile */
+        sigset_t mask, oldmask;
+        sigemptyset(&mask);
+        sigaddset(&mask, SIGTERM);
+        sigprocmask(SIG_BLOCK, &mask, &oldmask);
+       
+        kill(0, SIGTERM);
+       
+        /* Attendi 1 secondo */
+        struct timespec timeout2 = {1, 0};
+        nanosleep(&timeout2, NULL);
+       
+        /* Raccoglie i processi */
+        for (int i = terminati; i < num_processi; i++) {
+            pid_t pid = waitpid(-1, NULL, WNOHANG);
+            if (pid > 0) {
+                terminati++;
+            }
+        }
+       
+        printf("[RESPONSABILE] %d/%d processi terminati dopo SIGTERM\n",
+               terminati, num_processi);
+        fflush(stdout);
+    }
+
+    /* Se ancora non bastasse, SIGKILL */
+    if (terminati < num_processi) {
+        printf("[RESPONSABILE] Invio SIGKILL ai processi testardi...\n");
+        fflush(stdout);
+       
+        sigset_t mask2, oldmask2;
+        sigemptyset(&mask2);
+        sigaddset(&mask2, SIGKILL);
+        sigprocmask(SIG_BLOCK, &mask2, &oldmask2);
+       
+        kill(0, SIGKILL);
+       
+        while (terminati < num_processi) {
+            if (waitpid(-1, NULL, WNOHANG) > 0) {
+                terminati++;
+            }
+        }
+       
+        sigprocmask(SIG_SETMASK, &oldmask2, NULL);
+    }
+
+    printf("[RESPONSABILE] Tutti i %d processi terminati\n", num_processi);
+    fflush(stdout);
+   
+    stampa_stats_finali(shm, &cfg);
+   
+    /* Cleanup */
+    chiudi_sem(sem_primi);
+    chiudi_sem(sem_secondi);
+    chiudi_sem(sem_coffee);
+    chiudi_sem(sem_cassa);
+    chiudi_sem(sem_tavoli);
+    cleanup();
+   
+    distruggi_shm();
+    distruggi_tutti_sem();
+    distruggi_msg_queue(msgid);
+   
+    printf("\n[RESPONSABILE] Simulazione terminata con successo!\n");
+    fflush(stdout);
+    return 0;
+}

@@ -1,0 +1,36 @@
+#ifndef IPC_UTILS_H
+#define IPC_UTILS_H
+
+#include "common.h"
+
+/* Gestione memoria condivisa */
+ShmData* crea_shm(void);
+ShmData* apri_shm(void);
+void chiudi_shm(ShmData *shm);
+void distruggi_shm(void);
+
+/* Gestione semafori */
+sem_t* crea_sem(const char *name, int value);
+sem_t* apri_sem(const char *name);
+void chiudi_sem(sem_t *sem);
+void distruggi_sem(const char *name);
+void distruggi_tutti_sem(void);
+
+/* Gestione message queue */
+int crea_msg_queue(void);
+int apri_msg_queue(void);
+void distruggi_msg_queue(int msgid);
+
+/* Configurazione */
+int carica_config(const char *filename, Config *cfg);
+int carica_menu(const char *filename, Menu *menu);
+
+/* Utility */
+void error_exit(const char *msg);
+void simula_servizio(int avg_time, int percentuale, long n_nano);
+int tempo_casuale(int avg, int percentuale);
+void stampa_stats_giorno(ShmData *shm, int giorno, Config *cfg);
+void stampa_stats_finali(ShmData *shm, Config *cfg);
+void reset_stats_giorno(ShmData *shm);
+
+#endif
